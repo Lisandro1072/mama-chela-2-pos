@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, useCallback } from 'react'
 import { supabase } from '../lib/supabase'
 import type { Producto } from '../types/database'
+import { sincronizarStockSucursalYTotal } from '../lib/posSync'
 import {
   LayoutDashboard,
   Receipt,
@@ -19,6 +20,7 @@ import {
   Ban,
   X,
   Calendar,
+  Printer,
 } from 'lucide-react'
 
 export type SeccionAdmin = 'escritorio' | 'ventas' | 'cajas' | 'transferencias' | 'reportes'
@@ -354,13 +356,11 @@ export function AdminPanelView({
     const { data: userData } = await supabase.auth.getUser()
     const userId = userData.user?.id ?? null
 
-    // 1. Obtener productos de esa venta para devolver stock
     const { data: items } = await supabase
       .from('venta_detalles')
       .select('*')
       .eq('venta_id', ventaAnularModal.id)
 
-    // 2. Marcar venta como anulada
     const { error: errAnular } = await supabase
       .from('ventas')
       .update({
@@ -377,8 +377,7 @@ export function AdminPanelView({
       return
     }
 
-    // 3. Devolver stock a la sucursal de la venta
-    const sucVenta = ventaAnularModal.sucursal_id || sucursalId
+    const sucVenta = ventaAnularModal.sucursal_id || sucursalId || sucursales[0]?.id || null
     for (const det of (items as VentaDetalleItem[]) ?? []) {
       const cantDevolver = Number(det.cantidad) || 0
       if (cantDevolver <= 0) continue
@@ -391,27 +390,16 @@ export function AdminPanelView({
         : Number(productos.find((p) => p.id === det.producto_id)?.stock_actual ?? 0)
       const stockNuevo = stockAnt + cantDevolver
 
-      if (sucVenta) {
-        await supabase.from('inventario_sucursales').upsert(
-          {
-            sucursal_id: sucVenta,
-            producto_id: det.producto_id,
-            stock_actual: stockNuevo,
-            stock_minimo: invActual ? Number(invActual.stock_minimo) : 2,
-            actualizado_en: new Date().toISOString(),
-          },
-          { onConflict: 'sucursal_id,producto_id' }
-        )
-      }
-
-      await supabase
-        .from('productos')
-        .update({ stock_actual: stockNuevo, actualizado_en: new Date().toISOString() })
-        .eq('id', det.producto_id)
+      await sincronizarStockSucursalYTotal({
+        productoId: det.producto_id,
+        sucursalId: sucVenta,
+        nuevoStockSucursal: stockNuevo,
+        stockMinimoSucursal: invActual ? Number(invActual.stock_minimo) : 2,
+      })
 
       await supabase.from('movimientos_stock').insert({
         producto_id: det.producto_id,
-        sucursal_id: sucVenta || null,
+        sucursal_id: sucVenta,
         usuario_id: userId,
         tipo: 'entrada_ajuste',
         cantidad: cantDevolver,
@@ -424,7 +412,7 @@ export function AdminPanelView({
     setAnulando(false)
     setVentaAnularModal(null)
     setMotivoAnulacion('')
-    setAviso('Venta anulada y stock devuelto correctamente a la sucursal.')
+    setAviso('Venta anulada y stock sincronizado en sucursal y total.')
     await cargarDatos()
   }
 
@@ -452,6 +440,9 @@ export function AdminPanelView({
     return fila ? Number(fila.stock_actual) : 0
   }, [inventarios, origenId, productoTransfId])
 
+  const mismaSucursalTransf = Boolean(origenId && destinoId && origenId === destinoId)
+  const excedeStockTransf = (Number(cantidadTransf) || 0) > stockEnOrigen
+
   const ejecutarTransferencia = async (e: React.FormEvent) => {
     e.preventDefault()
     setErrorMsg(null)
@@ -463,7 +454,7 @@ export function AdminPanelView({
       return
     }
     if (origenId === destinoId) {
-      setErrorMsg('La sucursal de destino debe ser distinta a la de origen.')
+      setErrorMsg('Bloqueado: la sucursal de origen y destino no pueden ser la misma.')
       return
     }
     if (!cant || cant <= 0) {
@@ -471,7 +462,7 @@ export function AdminPanelView({
       return
     }
     if (cant > stockEnOrigen) {
-      setErrorMsg(`Stock insuficiente en origen (disponible: ${stockEnOrigen}).`)
+      setErrorMsg(`Bloqueado: stock insuficiente en origen (disponible: ${stockEnOrigen}).`)
       return
     }
 
@@ -490,25 +481,19 @@ export function AdminPanelView({
     const stockDestinoAnt = filaDestino ? Number(filaDestino.stock_actual) : 0
     const nuevoStockDestino = stockDestinoAnt + cant
 
-    await supabase.from('inventario_sucursales').upsert(
-      [
-        {
-          sucursal_id: origenId,
-          producto_id: productoTransfId,
-          stock_actual: nuevoStockOrigen,
-          stock_minimo: filaOrigen ? Number(filaOrigen.stock_minimo) : 2,
-          actualizado_en: new Date().toISOString(),
-        },
-        {
-          sucursal_id: destinoId,
-          producto_id: productoTransfId,
-          stock_actual: nuevoStockDestino,
-          stock_minimo: filaDestino ? Number(filaDestino.stock_minimo) : 2,
-          actualizado_en: new Date().toISOString(),
-        },
-      ],
-      { onConflict: 'sucursal_id,producto_id' }
-    )
+    await sincronizarStockSucursalYTotal({
+      productoId: productoTransfId,
+      sucursalId: origenId,
+      nuevoStockSucursal: nuevoStockOrigen,
+      stockMinimoSucursal: filaOrigen ? Number(filaOrigen.stock_minimo) : 2,
+    })
+
+    await sincronizarStockSucursalYTotal({
+      productoId: productoTransfId,
+      sucursalId: destinoId,
+      nuevoStockSucursal: nuevoStockDestino,
+      stockMinimoSucursal: filaDestino ? Number(filaDestino.stock_minimo) : 2,
+    })
 
     await supabase.from('transferencias_stock').insert({
       sucursal_origen_id: origenId,
@@ -625,7 +610,6 @@ export function AdminPanelView({
 
   return (
     <div className="space-y-4">
-      {/* Subnavegación de administración + alcance de sedes */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {[
@@ -760,7 +744,6 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* ESCRITORIO */}
       {seccion === 'escritorio' && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -870,13 +853,10 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* HISTORIAL DE VENTAS CON DETALLE Y ANULACIÓN */}
       {seccion === 'ventas' && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-bold text-base">
-              Historial de ventas ({ventasTabla.length})
-            </h3>
+            <h3 className="font-bold text-base">Historial de ventas ({ventasTabla.length})</h3>
             <div className="flex flex-wrap gap-1.5 text-xs">
               {[
                 { id: 'todos', label: 'Todos' },
@@ -1025,7 +1005,6 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* CAJAS Y CUÁNTO SE VENDIÓ CADA DÍA */}
       {seccion === 'cajas' && (
         <div className="space-y-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
@@ -1130,7 +1109,6 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* TRANSFERENCIAS DE STOCK ENTRE SUCURSALES */}
       {seccion === 'transferencias' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <form
@@ -1144,7 +1122,14 @@ export function AdminPanelView({
 
             {sucursales.length < 2 && (
               <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs">
-                Crea al menos 2 sucursales desde <b>Inventario → Nueva sucursal</b> para transferir stock.
+                Crea al menos 2 sucursales desde <b>Inventario → Nueva sucursal</b> para transferir
+                stock.
+              </div>
+            )}
+
+            {mismaSucursalTransf && (
+              <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-xs">
+                La sucursal de origen y destino son iguales. Elige otra sucursal de destino.
               </div>
             )}
 
@@ -1208,6 +1193,11 @@ export function AdminPanelView({
                 placeholder="Ej. 5"
                 className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm"
               />
+              {excedeStockTransf && (
+                <p className="text-xs text-red-400 mt-1">
+                  Supera el stock disponible en origen ({stockEnOrigen}).
+                </p>
+              )}
             </div>
 
             <div>
@@ -1223,7 +1213,12 @@ export function AdminPanelView({
 
             <button
               type="submit"
-              disabled={transfiriendo || sucursales.length < 2}
+              disabled={
+                transfiriendo ||
+                sucursales.length < 2 ||
+                mismaSucursalTransf ||
+                excedeStockTransf
+              }
               className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 font-semibold text-sm transition"
             >
               {transfiriendo ? 'Transfiriendo...' : 'Transferir stock'}
@@ -1275,15 +1270,14 @@ export function AdminPanelView({
         </div>
       )}
 
-      {/* REPORTES POR RANGO DE FECHAS */}
       {seccion === 'reportes' && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4">
             <div className="space-y-1.5">
               <h3 className="font-bold text-base">Reporte de Ventas</h3>
               <p className="text-xs sm:text-sm text-slate-400">
-                Descarga en CSV las ventas filtradas desde{' '}
-                <b>{fechaDesde || 'el inicio'}</b> hasta <b>{fechaHasta || 'hoy'}</b>.
+                Descarga en CSV las ventas filtradas desde <b>{fechaDesde || 'el inicio'}</b>{' '}
+                hasta <b>{fechaHasta || 'hoy'}</b>.
               </p>
             </div>
             <button
@@ -1382,13 +1376,23 @@ export function AdminPanelView({
               </div>
             )}
 
-            <div className="pt-3 border-t border-slate-800 flex items-center justify-between">
+            <div className="pt-3 border-t border-slate-800 flex items-center justify-between gap-2">
               <span className="text-xs text-slate-400 uppercase">
                 Método: <b>{ventaDetalleModal.metodo_pago}</b>
               </span>
-              <span className="text-lg font-extrabold text-emerald-400">
-                Total: Bs {Number(ventaDetalleModal.total).toFixed(2)}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-base font-extrabold text-emerald-400">
+                  Bs {Number(ventaDetalleModal.total).toFixed(2)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold inline-flex items-center gap-1"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Imprimir
+                </button>
+              </div>
             </div>
           </div>
         </div>

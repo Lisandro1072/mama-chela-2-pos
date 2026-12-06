@@ -2,6 +2,12 @@ import { useEffect, useMemo, useState, useCallback } from 'react'
 import { supabase } from '../lib/supabase'
 import type { Producto } from '../types/database'
 import {
+  guardarEnColaOffline,
+  leerColaOffline,
+  sincronizarStockSucursalYTotal,
+  sincronizarVentasOffline,
+} from '../lib/posSync'
+import {
   ScanBarcode,
   Camera,
   Search,
@@ -21,6 +27,10 @@ import {
   Keyboard,
   Store,
   Type,
+  Candy,
+  WifiOff,
+  RefreshCw,
+  Printer,
 } from 'lucide-react'
 
 interface Sucursal {
@@ -69,6 +79,17 @@ interface VentaResumen {
   creado_en: string
 }
 
+interface ComprobanteData {
+  fecha: string
+  sucursal: string
+  metodo: string
+  clientePrestamo: string | null
+  items: Array<{ nombre: string; cantidad: number; precio: number; subtotal: number }>
+  total: number
+  cambio: number
+  offline?: boolean
+}
+
 export function PosView({
   esAdmin,
   onAbrirCamara,
@@ -89,10 +110,14 @@ export function PosView({
   })
 
   const [busqueda, setBusqueda] = useState('')
+  const [soloSueltosSinCodigo, setSoloSueltosSinCodigo] = useState(false)
   const [carrito, setCarrito] = useState<ItemCarrito[]>([])
   const [cargando, setCargando] = useState(true)
   const [mensaje, setMensaje] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  const [pendientesOffline, setPendientesOffline] = useState<number>(() => leerColaOffline().length)
+  const [sincronizandoOffline, setSincronizandoOffline] = useState(false)
 
   // Caja actual
   const [cajaActiva, setCajaActiva] = useState<CajaSesion | null>(null)
@@ -117,6 +142,9 @@ export function PosView({
   const [efectivoRecibido, setEfectivoRecibido] = useState('')
   const [nombrePrestamo, setNombrePrestamo] = useState('')
   const [procesandoVenta, setProcesandoVenta] = useState(false)
+
+  // Comprobante imprimible post-venta
+  const [comprobante, setComprobante] = useState<ComprobanteData | null>(null)
 
   useEffect(() => {
     if (sucursalId && sucursalId !== sucursalActual) {
@@ -146,6 +174,7 @@ export function PosView({
   const cargarTodo = useCallback(async () => {
     setCargando(true)
     setError(null)
+    setPendientesOffline(leerColaOffline().length)
 
     const [
       { data: prods, error: errProds },
@@ -224,9 +253,34 @@ export function PosView({
     setCargando(false)
   }, [sucursalId, sucursalActual, onCambiarSucursal])
 
+  const ejecutarSyncOffline = useCallback(async () => {
+    if (!navigator.onLine) {
+      setError('Aún no hay conexión a internet para sincronizar.')
+      return
+    }
+    setSincronizandoOffline(true)
+    const res = await sincronizarVentasOffline()
+    setSincronizandoOffline(false)
+    setPendientesOffline(res.pendientes)
+    if (res.sincronizadas > 0) {
+      setMensaje(`Se sincronizaron ${res.sincronizadas} venta(s) guardadas sin internet.`)
+      await cargarTodo()
+    }
+  }, [cargarTodo])
+
   useEffect(() => {
     cargarTodo()
   }, [cargarTodo])
+
+  useEffect(() => {
+    const onOnline = () => {
+      if (leerColaOffline().length > 0) {
+        ejecutarSyncOffline()
+      }
+    }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [ejecutarSyncOffline])
 
   const getStockDisponible = useCallback(
     (p: Producto) => {
@@ -242,7 +296,7 @@ export function PosView({
       setError(null)
       const disponible = getStockDisponible(prod)
       if (disponible <= 0) {
-        setError(`Sin stock en esta sucursal para "${prod.nombre}".`)
+        setError(`Sin stock disponible en esta sucursal para "${prod.nombre}".`)
         return
       }
 
@@ -251,7 +305,7 @@ export function PosView({
         if (idx >= 0) {
           const nuevaCant = prev[idx].cantidad + 1
           if (nuevaCant > disponible) {
-            setError(`Stock máximo en sucursal (${disponible}) para "${prod.nombre}".`)
+            setError(`Solo quedan ${disponible} en sucursal para "${prod.nombre}".`)
             return prev
           }
           const copia = [...prev]
@@ -274,7 +328,7 @@ export function PosView({
         if (item.producto.id !== productoId) return item
         const max = getStockDisponible(item.producto)
         if (nuevaCantidad > max) {
-          setError(`Solo hay ${max} en esta sucursal para "${item.producto.nombre}".`)
+          setError(`Stock máximo en sucursal (${max}) para "${item.producto.nombre}".`)
           return item
         }
         return { ...item, cantidad: nuevaCantidad }
@@ -294,7 +348,7 @@ export function PosView({
       if (!encontrado) {
         setCodigoManualInput(limpio)
         setModalCodigoManual(true)
-        setError(`No se reconoció el código "${limpio}". Puedes ingresar o corregir el código aquí.`)
+        setError(`No se reconoció el código "${limpio}". Puedes ingresarlo manualmente.`)
         return
       }
 
@@ -326,13 +380,19 @@ export function PosView({
     setMensaje(`Agregado al ticket: ${match.nombre}`)
   }
 
-  // Listener global para lector láser en Caja
   useEffect(() => {
     let buffer = ''
     let ultimoTiempo = Date.now()
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!cajaActiva || modalCobro || modalConfigQr || modalCierreAbierto || modalCodigoManual) {
+      if (
+        !cajaActiva ||
+        modalCobro ||
+        modalConfigQr ||
+        modalCierreAbierto ||
+        modalCodigoManual ||
+        comprobante
+      ) {
         return
       }
       const target = e.target as HTMLElement | null
@@ -371,6 +431,7 @@ export function PosView({
     modalConfigQr,
     modalCierreAbierto,
     modalCodigoManual,
+    comprobante,
     manejarCodigoVenta,
   ])
 
@@ -411,7 +472,7 @@ export function PosView({
     if (creada) {
       setCajaActiva(creada as CajaSesion)
     }
-    setMensaje('Caja abierta correctamente. ¡Ya puedes escanear y cobrar!')
+    setMensaje('Caja abierta correctamente. ¡Ya puedes escanear o cobrar!')
     await cargarTodo()
   }
 
@@ -445,6 +506,13 @@ export function PosView({
 
   const iniciarCobro = () => {
     if (carrito.length === 0) return
+    for (const item of carrito) {
+      const disp = getStockDisponible(item.producto)
+      if (item.cantidad > disp) {
+        setError(`Stock insuficiente en sucursal para "${item.producto.nombre}" (disp: ${disp}).`)
+        return
+      }
+    }
     setError(null)
     setMetodoPago('efectivo')
     setEfectivoRecibido(totalCarrito.toFixed(2))
@@ -496,71 +564,133 @@ export function PosView({
 
     const { data: userData } = await supabase.auth.getUser()
     const userId = userData.user?.id ?? null
+    const sucEfectiva = sucursalActual || cajaActiva.sucursal_id || null
 
-    const { data: ventaCreada, error: errVenta } = await supabase
-      .from('ventas')
-      .insert({
-        caja_id: cajaActiva.id,
-        sucursal_id: sucursalActual || cajaActiva.sucursal_id || null,
-        usuario_id: userId,
-        total: totalCarrito,
-        metodo_pago: metodoPago,
-        monto_efectivo: montoEfectivo,
-        monto_qr: montoQr,
-        monto_prestamo: montoPrestamo,
-        monto_recibido: montoRecibido,
-        cambio,
-        cliente_prestamo: clientePrestamo,
-        estado_pago: estadoPago,
-      })
-      .select()
-      .single()
-
-    if (errVenta || !ventaCreada) {
-      setProcesandoVenta(false)
-      setError('Error al registrar la venta: ' + (errVenta?.message ?? 'error desconocido'))
-      return
+    const ventaPayload = {
+      caja_id: cajaActiva.id,
+      sucursal_id: sucEfectiva,
+      usuario_id: userId,
+      total: totalCarrito,
+      metodo_pago: metodoPago,
+      monto_efectivo: montoEfectivo,
+      monto_qr: montoQr,
+      monto_prestamo: montoPrestamo,
+      monto_recibido: montoRecibido,
+      cambio,
+      cliente_prestamo: clientePrestamo,
+      estado_pago: estadoPago,
     }
 
-    const detalles = carrito.map((item) => ({
-      venta_id: ventaCreada.id,
+    const detallesPayload = carrito.map((item) => ({
       producto_id: item.producto.id,
       cantidad: item.cantidad,
       precio_unitario: Number(item.producto.precio_venta),
       subtotal: item.cantidad * Number(item.producto.precio_venta),
     }))
 
-    await supabase.from('venta_detalles').insert(detalles)
+    const itemsStock = carrito.map((item) => ({
+      producto_id: item.producto.id,
+      sucursal_id: sucEfectiva,
+      cantidad: item.cantidad,
+      motivo:
+        metodoPago === 'prestamo'
+          ? `Préstamo a ${clientePrestamo}`
+          : `Venta (${metodoPago.toUpperCase()})`,
+    }))
+
+    const snapshotItems = carrito.map((i) => ({
+      nombre: i.producto.nombre,
+      cantidad: i.cantidad,
+      precio: Number(i.producto.precio_venta),
+      subtotal: i.cantidad * Number(i.producto.precio_venta),
+    }))
+
+    const nombreSuc =
+      sucursales.find((s) => s.id === sucEfectiva)?.nombre ?? 'Sucursal'
+
+    // Si no hay red o falla la inserción en Supabase, guardar en cola offline
+    if (!navigator.onLine) {
+      guardarEnColaOffline({
+        localId: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+        creadoEn: new Date().toISOString(),
+        ventaPayload,
+        detallesPayload,
+        itemsStock,
+      })
+      setPendientesOffline(leerColaOffline().length)
+      setProcesandoVenta(false)
+      setModalCobro(false)
+      setCarrito([])
+      setMensaje('Sin internet: venta guardada en respaldo local para sincronizar.')
+      setComprobante({
+        fecha: new Date().toLocaleString('es-BO'),
+        sucursal: nombreSuc,
+        metodo: metodoPago.toUpperCase(),
+        clientePrestamo,
+        items: snapshotItems,
+        total: totalCarrito,
+        cambio,
+        offline: true,
+      })
+      return
+    }
+
+    const { data: ventaCreada, error: errVenta } = await supabase
+      .from('ventas')
+      .insert(ventaPayload)
+      .select()
+      .single()
+
+    if (errVenta || !ventaCreada) {
+      guardarEnColaOffline({
+        localId: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+        creadoEn: new Date().toISOString(),
+        ventaPayload,
+        detallesPayload,
+        itemsStock,
+      })
+      setPendientesOffline(leerColaOffline().length)
+      setProcesandoVenta(false)
+      setModalCobro(false)
+      setCarrito([])
+      setMensaje('Conexión inestable: venta guardada en cola local para sincronizar.')
+      setComprobante({
+        fecha: new Date().toLocaleString('es-BO'),
+        sucursal: nombreSuc,
+        metodo: metodoPago.toUpperCase(),
+        clientePrestamo,
+        items: snapshotItems,
+        total: totalCarrito,
+        cambio,
+        offline: true,
+      })
+      return
+    }
+
+    await supabase.from('venta_detalles').insert(
+      detallesPayload.map((d) => ({
+        ...d,
+        venta_id: ventaCreada.id,
+      }))
+    )
 
     for (const item of carrito) {
       const stockAnterior = getStockDisponible(item.producto)
       const stockNuevo = Math.max(0, stockAnterior - item.cantidad)
       const filaActual = invSucursal[item.producto.id]
 
-      if (sucursalActual) {
-        await supabase.from('inventario_sucursales').upsert(
-          {
-            sucursal_id: sucursalActual,
-            producto_id: item.producto.id,
-            stock_actual: stockNuevo,
-            stock_minimo: filaActual ? Number(filaActual.stock_minimo) : Number(item.producto.stock_minimo) || 2,
-            actualizado_en: new Date().toISOString(),
-          },
-          { onConflict: 'sucursal_id,producto_id' }
-        )
-      }
-
-      await supabase
-        .from('productos')
-        .update({
-          stock_actual: stockNuevo,
-          actualizado_en: new Date().toISOString(),
-        })
-        .eq('id', item.producto.id)
+      await sincronizarStockSucursalYTotal({
+        productoId: item.producto.id,
+        sucursalId: sucEfectiva,
+        nuevoStockSucursal: stockNuevo,
+        stockMinimoSucursal: filaActual
+          ? Number(filaActual.stock_minimo)
+          : Number(item.producto.stock_minimo) || 2,
+      })
 
       await supabase.from('movimientos_stock').insert({
         producto_id: item.producto.id,
-        sucursal_id: sucursalActual || null,
+        sucursal_id: sucEfectiva,
         usuario_id: userId,
         tipo: 'salida_venta',
         cantidad: item.cantidad,
@@ -588,6 +718,16 @@ export function PosView({
         `¡Venta de Bs ${totalCarrito.toFixed(2)} cobrada por ${metodoPago.toUpperCase()}!`
       )
     }
+
+    setComprobante({
+      fecha: new Date().toLocaleString('es-BO'),
+      sucursal: nombreSuc,
+      metodo: metodoPago.toUpperCase(),
+      clientePrestamo,
+      items: snapshotItems,
+      total: totalCarrito,
+      cambio,
+    })
 
     await cargarTodo()
   }
@@ -635,13 +775,17 @@ export function PosView({
 
   const productosFiltrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase()
-    if (!q) return productos.slice(0, 24)
-    return productos.filter(
+    const base = soloSueltosSinCodigo
+      ? productos.filter((p) => !(p.codigo_barras ?? '').trim())
+      : productos
+
+    if (!q) return base.slice(0, 30)
+    return base.filter(
       (p) =>
         p.nombre.toLowerCase().includes(q) ||
         (p.codigo_barras ?? '').toLowerCase().includes(q)
     )
-  }, [productos, busqueda])
+  }, [productos, busqueda, soloSueltosSinCodigo])
 
   const escalaTexto = letraGrande ? 'text-base sm:text-lg' : 'text-sm'
   const escalaBoton = letraGrande ? 'py-3 px-4 text-sm sm:text-base' : 'py-2.5 px-3.5 text-xs'
@@ -656,7 +800,9 @@ export function PosView({
 
   if (!cajaActiva) {
     return (
-      <div className={`max-w-md mx-auto bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 ${escalaTexto}`}>
+      <div
+        className={`max-w-md mx-auto bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 ${escalaTexto}`}
+      >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-400">
@@ -730,6 +876,25 @@ export function PosView({
 
   return (
     <div className={`space-y-4 ${escalaTexto}`}>
+      {/* Barra de respaldo offline si hay ventas pendientes */}
+      {pendientesOffline > 0 && (
+        <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+          <span className="flex items-center gap-2">
+            <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+            Hay <b>{pendientesOffline}</b> venta(s) guardada(s) sin internet pendientes de subir.
+          </span>
+          <button
+            type="button"
+            disabled={sincronizandoOffline}
+            onClick={ejecutarSyncOffline}
+            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${sincronizandoOffline ? 'animate-spin' : ''}`} />
+            {sincronizandoOffline ? 'Sincronizando...' : 'Sincronizar ahora'}
+          </button>
+        </div>
+      )}
+
       {/* Barra superior de sucursal, caja y letra grande */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm">
@@ -844,8 +1009,8 @@ export function PosView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7 space-y-3">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-            <div className="flex gap-2">
-              <div className="relative flex-1">
+            <div className="flex flex-wrap gap-2">
+              <div className="relative flex-1 min-w-[180px]">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
@@ -857,6 +1022,20 @@ export function PosView({
                   }`}
                 />
               </div>
+
+              <button
+                type="button"
+                onClick={() => setSoloSueltosSinCodigo((v) => !v)}
+                className={`rounded-xl border font-semibold flex items-center gap-1.5 shrink-0 transition ${escalaBoton} ${
+                  soloSueltosSinCodigo
+                    ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                <Candy className="w-4 h-4" />
+                <span>Sueltos / Sin código</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => onAbrirCamara(manejarCodigoVenta)}
@@ -868,7 +1047,7 @@ export function PosView({
             </div>
             <p className="text-xs text-slate-400 flex items-center gap-1.5">
               <ScanBarcode className="w-4 h-4 text-emerald-400 shrink-0" />
-              Escanea con láser o cámara. Si no reconoce el código, podrás ingresarlo manualmente.
+              Usa <b>Sueltos / Sin código</b> para chicles, chupetes o golosinas al toque sin escanear.
             </p>
           </div>
 
@@ -888,11 +1067,19 @@ export function PosView({
                       : 'bg-slate-900 border-slate-800 hover:border-emerald-500/50 active:scale-[0.98]'
                   }`}
                 >
-                  <p className={`font-semibold text-slate-100 line-clamp-2 ${letraGrande ? 'text-base' : 'text-sm'}`}>
+                  <p
+                    className={`font-semibold text-slate-100 line-clamp-2 ${
+                      letraGrande ? 'text-base' : 'text-sm'
+                    }`}
+                  >
                     {p.nombre}
                   </p>
                   <div className="flex items-center justify-between pt-1.5 border-t border-slate-800/70">
-                    <span className={`font-extrabold text-emerald-400 ${letraGrande ? 'text-base sm:text-lg' : 'text-sm'}`}>
+                    <span
+                      className={`font-extrabold text-emerald-400 ${
+                        letraGrande ? 'text-base sm:text-lg' : 'text-sm'
+                      }`}
+                    >
                       Bs {Number(p.precio_venta).toFixed(2)}
                     </span>
                     <span className="text-xs text-slate-400">Stock: {stockSuc}</span>
@@ -907,7 +1094,11 @@ export function PosView({
         <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col justify-between min-h-[380px]">
           <div className="space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
-              <h3 className={`font-bold flex items-center gap-2 ${letraGrande ? 'text-lg sm:text-xl' : 'text-base'}`}>
+              <h3
+                className={`font-bold flex items-center gap-2 ${
+                  letraGrande ? 'text-lg sm:text-xl' : 'text-base'
+                }`}
+              >
                 <ShoppingCart className="w-5 h-5 text-emerald-400" />
                 Ticket de venta
               </h3>
@@ -936,7 +1127,11 @@ export function PosView({
                     className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0 flex-1">
-                      <p className={`font-medium text-slate-100 truncate ${letraGrande ? 'text-base' : 'text-sm'}`}>
+                      <p
+                        className={`font-medium text-slate-100 truncate ${
+                          letraGrande ? 'text-base' : 'text-sm'
+                        }`}
+                      >
                         {producto.nombre}
                       </p>
                       <p className="text-xs text-slate-400">
@@ -984,7 +1179,11 @@ export function PosView({
           <div className="pt-3 border-t border-slate-800 space-y-3 mt-4">
             <div className="flex items-center justify-between">
               <span className="text-slate-400">Total a cobrar</span>
-              <span className={`font-extrabold text-emerald-400 ${letraGrande ? 'text-3xl' : 'text-2xl'}`}>
+              <span
+                className={`font-extrabold text-emerald-400 ${
+                  letraGrande ? 'text-3xl' : 'text-2xl'
+                }`}
+              >
                 Bs {totalCarrito.toFixed(2)}
               </span>
             </div>
@@ -1186,7 +1385,8 @@ export function PosView({
                   />
                 </div>
                 <p className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5">
-                  Quedará registrado como préstamo por <b>Bs {totalCarrito.toFixed(2)}</b> y se descontará el stock en esta sucursal.
+                  Quedará registrado como préstamo por <b>Bs {totalCarrito.toFixed(2)}</b> y se
+                  descontará el stock en esta sucursal.
                 </p>
               </div>
             )}
@@ -1199,6 +1399,76 @@ export function PosView({
             >
               {procesandoVenta ? 'Guardando...' : 'Confirmar y registrar'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Comprobante / Ticket Imprimible */}
+      {comprobante && (
+        <div className="fixed inset-0 z-40 bg-black/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white text-slate-900 rounded-2xl p-5 space-y-3 shadow-2xl">
+            <div className="text-center border-b border-slate-200 pb-2.5">
+              <h3 className="font-extrabold text-lg">Mamá Chela 2</h3>
+              <p className="text-xs text-slate-600">{comprobante.sucursal}</p>
+              <p className="text-[11px] text-slate-500">{comprobante.fecha}</p>
+              {comprobante.offline && (
+                <p className="text-[11px] font-bold text-amber-700 mt-1">
+                  Guardado sin conexión (pendiente de sync)
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1.5 text-xs">
+              {comprobante.items.map((it, idx) => (
+                <div key={idx} className="flex justify-between">
+                  <span>
+                    {it.cantidad} × {it.nombre}
+                  </span>
+                  <span className="font-semibold">Bs {it.subtotal.toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="border-t border-slate-200 pt-2.5 space-y-1 text-xs">
+              <div className="flex justify-between">
+                <span>Método:</span>
+                <b className="uppercase">{comprobante.metodo}</b>
+              </div>
+              {comprobante.clientePrestamo && (
+                <div className="flex justify-between text-amber-800">
+                  <span>Deudor:</span>
+                  <b>{comprobante.clientePrestamo}</b>
+                </div>
+              )}
+              {comprobante.cambio > 0 && (
+                <div className="flex justify-between">
+                  <span>Cambio:</span>
+                  <b>Bs {comprobante.cambio.toFixed(2)}</b>
+                </div>
+              )}
+              <div className="flex justify-between text-base font-extrabold pt-1 border-t border-slate-200">
+                <span>Total:</span>
+                <span>Bs {comprobante.total.toFixed(2)}</span>
+              </div>
+            </div>
+
+            <div className="flex gap-2 pt-2 print:hidden">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex-1 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Printer className="w-4 h-4" />
+                Imprimir
+              </button>
+              <button
+                type="button"
+                onClick={() => setComprobante(null)}
+                className="flex-1 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+              >
+                Listo
+              </button>
+            </div>
           </div>
         </div>
       )}
